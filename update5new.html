@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Pixel Maze Runner — Sleep Lesson</title>
+<style>
+  :root{
+    --bg:#071022;
+    --panel:rgba(0,0,0,0.6);
+    --accent:#6ee7b7;
+  }
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,monospace;background:linear-gradient(180deg,#061022 0%,#07132a 100%);color:#e6eef6}
+  .center{display:flex;align-items:center;justify-content:center;height:100%}
+  #ui{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  .card{background:var(--panel);border:2px solid rgba(255,255,255,0.06);backdrop-filter:blur(6px);padding:18px;border-radius:12px;pointer-events:auto;text-align:center}
+  button{cursor:pointer;background:var(--accent);border:none;padding:10px 14px;border-radius:8px;font-weight:700}
+  canvas{image-rendering:pixelated;border:10px solid #041023;background:#071022;box-shadow:0 8px 30px rgba(0,0,0,0.6)}
+  .small{font-size:12px;opacity:0.95}
+  .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+  .lesson{max-width:720px;white-space:pre-wrap}
+  .hud{display:flex;gap:8px}
+  .muted{opacity:0.8;font-size:13px}
+</style>
+</head>
+<body>
+  <div id="ui">
+    <div id="intro" class="card">
+      <h1>PIXEL MAZE RUNNER</h1>
+      <p class="small">Escape 5 pixel mazes while chased by sleepy monsters. Finish each level to unlock the next and read a moral lesson about sleep deprivation.</p>
+      <div style="margin-top:12px"><button id="startBtn">Start Game</button></div>
+      <p class="small muted" style="margin-top:8px">Use Arrow keys or WASD. If you die, you return to the start of the current level; progress remains unlocked.</p>
+    </div>
+  </div>
+
+  <div class="center" id="gameArea" style="display:none;flex-direction:column;gap:10px;">
+    <canvas id="gameCanvas"></canvas>
+    <div style="display:flex;gap:12px;align-items:center">
+      <div class="card small hud">Level: <strong id="levelLabel" style="margin:0 6px">1</strong>/5</div>
+      <div class="card small hud">Chaser: <span id="monsterLabel">-</span></div>
+      <div class="card small hud">Status: <span id="statusLabel">Ready</span></div>
+      <div class="card small hud">Lives: <span id="livesLabel">3</span></div>
+    </div>
+  </div>
+
+  <div id="overlay" class="overlay" style="display:none;">
+    <div class="card lesson">
+      <h2 id="overlayTitle">Lesson</h2>
+      <p id="overlayText"></p>
+      <div style="display:flex;gap:8px;justify-content:center;margin-top:12px">
+        <button id="nextBtn">Next Level</button>
+        <button id="restartBtn">Restart Game</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* Pixel Maze Runner — Full rewrite
+   - pure HTML/CSS/JS single file
+   - grid movement, bomber-style walls, 5 levels
+   - monster slower than player (moves less often)
+   - finish shows longer moral lesson
+*/
+
+(() => {
+  // Config
+  const TILE = 16;          // tile pixels (internal)
+  const COLS = 32;
+  const ROWS = 24;
+  const SCALE = 2;         // CSS upscale for crisp pixel look
+  const MOVE_INTERVAL = 110; // ms per movement tick (player & monster decision)
+  const START_LIVES = 3;
+
+  // Elements
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const startBtn = document.getElementById('startBtn');
+  const intro = document.getElementById('intro');
+  const gameArea = document.getElementById('gameArea');
+  const levelLabel = document.getElementById('levelLabel');
+  const monsterLabel = document.getElementById('monsterLabel');
+  const statusLabel = document.getElementById('statusLabel');
+  const livesLabel = document.getElementById('livesLabel');
+  const overlay = document.getElementById('overlay');
+  const overlayTitle = document.getElementById('overlayTitle');
+  const overlayText = document.getElementById('overlayText');
+  const nextBtn = document.getElementById('nextBtn');
+  const restartBtn = document.getElementById('restartBtn');
+
+  // Canvas size (low-res internal, CSS scaled)
+  canvas.width = TILE * COLS;
+  canvas.height = TILE * ROWS;
+  canvas.style.width = (canvas.width * SCALE) + '-3px';
+  canvas.style.height = (canvas.height * SCALE) + '-3px';
+
+  // Player state
+  const player = { x: 1, y: 1, dir: 1, frame: 0, frameTimer: 0, lives: START_LIVES };
+
+  // Monsters (five), each with text lesson
+  const monsterDefs = [
+    { name: 'Nod',  color: '#ef4444', baseSpeed: 0.60, lesson: 'Short-term sleep loss reduces reaction speed and alertness. Even a little lost sleep makes you slower to respond and more likely to make small but important mistakes.' },
+    { name: 'Zar',  color: '#f97316', baseSpeed: 0.66, lesson: 'Missing sleep makes focus and decision-making worse. Tasks that used to be simple become harder, and you may take longer or choose poorly.' },
+    { name: 'Murk', color: '#eab308', baseSpeed: 0.70, lesson: 'Chronic sleep deprivation harms memory formation and emotional balance. Over time, this reduces learning and makes mood swings more likely.' },
+    { name: 'Gloom',color: '#7c3aed', baseSpeed: 0.74, lesson: 'Long-term lack of sleep increases accident risk and health problems like lowered immunity. Regular rest protects both body and mind.' },
+    { name: 'Vast', color: '#06b6d4', baseSpeed: 0.80, lesson: 'Sleep is the brain and body\'s recovery time. Sufficient sleep improves memory, concentration, mood, and reaction time.' }
+  ];
+
+  // Tile legend
+  // 0 = floor, 1 = indestructible, 2 = start, 3 = finish, 4 = breakable
+  function createBomberGrid(seedIndex = 0) {
+    // base grid
+    const g = Array.from({length: ROWS}, () => Array(COLS).fill(0));
+    // borders
+    for (let r = 0; r < ROWS; r++) g[r][0] = g[r][COLS-1] = 1;
+    for (let c = 0; c < COLS; c++) g[0][c] = g[ROWS-1][c] = 1;
+    // indestructible pattern
+    for (let r = 2; r < ROWS - 2; r += 2) {
+      for (let c = 2; c < COLS - 2; c += 2) g[r][c] = 1;
+    }
+    // breakable blocks (lower density so paths exist)
+    const baseChance = 0.12 + seedIndex*0.01;
+    for (let r = 1; r < ROWS-1; r++) {
+      for (let c = 1; c < COLS-1; c++) {
+        if (g[r][c] === 0 && Math.random() < baseChance) {
+          // keep safe corners clear
+          if ((r < 3 && c < 4) || (r > ROWS-4 && c > COLS-5) || (r < 3 && c > COLS-5) || (r > ROWS-4 && c < 4)) continue;
+          g[r][c] = 4;
+        }
+      }
+    }
+    // additional carving to ensure walkable corridors
+    const extra = 10 + seedIndex * 3;
+    for (let k = 0; k < extra; k++) {
+      const r = 2 + Math.floor(Math.random()*(ROWS-4));
+      const c = 2 + Math.floor(Math.random()*(COLS-4));
+      if (Math.random() < 0.5) {
+        for (let rr = r-1; rr <= r+1; rr++) if (rr > 0 && rr < ROWS-1) g[rr][c] = 0;
+      } else {
+        for (let cc = c-1; cc <= c+1; cc++) if (cc > 0 && cc < COLS-1) g[r][cc] = 0;
+      }
+    }
+    // place start and finish in opposite corners
+    g[1][1] = 2;
+    g[ROWS-2][COLS-2] = 3;
+    return g;
+  }
+
+  const levels = [0,1,2,3,4].map(i => createBomberGrid(i));
+  let curLevel = 0;
+  let grid = levels[curLevel];
+
+  // Monster runtime state
+  let monster = { x: COLS - 3, y: ROWS - 3, speed: monsterDefs[0].baseSpeed - 0.08, color: monsterDefs[0].color, name: monsterDefs[0].name };
+
+  // Input
+  const keys = {};
+  window.addEventListener('keydown', e => { keys[e.key] = true; });
+  window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+  // Utility
+  function findTile(val) {
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if (grid[r][c] === val) return { x: c, y: r };
+      }
+    }
+    return null;
+  }
+
+  function setLevel(n) {
+    curLevel = n;
+    grid = levels[curLevel];
+    const start = findTile(2) || {x:1,y:1};
+    player.x = start.x; player.y = start.y;
+    player.dir = 1; player.frame = 0; player.frameTimer = 0;
+    // spawn monster near finish
+    const finish = findTile(3) || {x:COLS-2, y:ROWS-2};
+    monster.x = Math.max(2, finish.x - 1); monster.y = Math.max(2, finish.y - 1);
+    // ensure monster a little slower than player (subtract ~0.08 to feel ~1-pixel slower)
+    monster.speed = Math.max(0.05, monsterDefs[curLevel].baseSpeed - 0.08);
+    monster.color = monsterDefs[curLevel].color;
+    monster.name = monsterDefs[curLevel].name;
+    levelLabel.textContent = (curLevel + 1);
+    monsterLabel.textContent = monster.name;
+    statusLabel.textContent = 'Running';
+    nextBtn.disabled = true;
+    livesLabel.textContent = player.lives;
+  }
+
+  // Movement check (can't walk into indestructible or breakable while moving; breakable considered blocking)
+  function canStep(x, y) {
+    if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return false;
+    return grid[y][x] === 0 || grid[y][x] === 2 || grid[y][x] === 3;
+  }
+
+  // Player step (grid-based)
+  function stepPlayer() {
+    let dx = 0, dy = 0;
+    if (keys['ArrowUp'] || keys['w']) dy = -1;
+    if (keys['ArrowDown'] || keys['s']) dy = 1;
+    if (keys['ArrowLeft'] || keys['a']) dx = -1;
+    if (keys['ArrowRight'] || keys['d']) dx = 1;
+    if (dx !== 0 && dy !== 0) dy = 0; // prioritize horizontal
+    if (dx !== 0 || dy !== 0) {
+      const nx = player.x + dx, ny = player.y + dy;
+      if (canStep(nx, ny)) {
+        player.x = nx; player.y = ny;
+      }
+      player.dir = dx < 0 ? -1 : (dx > 0 ? 1 : player.dir);
+      player.frameTimer++;
+      if (player.frameTimer > 6) { player.frame = (player.frame + 1) % 2; player.frameTimer = 0; }
+    } else {
+      player.frame = 0; player.frameTimer = 0;
+    }
+  }
+
+  // BFS pathfinder for monster (avoids indestructible and breakable tiles)
+  function bfsNext(sx, sy, tx, ty) {
+    const queue = [];
+    const visited = Array.from({length: ROWS}, () => Array(COLS).fill(false));
+    queue.push({x: sx, y: sy, from: null});
+    visited[sy][sx] = true;
+    let found = null;
+    for (let i = 0; i < queue.length; i++) {
+      const cur = queue[i];
+      if (cur.x === tx && cur.y === ty) { found = cur; break; }
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+      for (const d of dirs) {
+        const nx = cur.x + d[0], ny = cur.y + d[1];
+        if (nx >= 0 && ny >= 0 && nx < COLS && ny < ROWS && !visited[ny][nx] && grid[ny][nx] !== 1 && grid[ny][nx] !== 4) {
+          visited[ny][nx] = true;
+          queue.push({x: nx, y: ny, from: cur});
+        }
+      }
+    }
+    if (!found) return null;
+    // backtrack to find first step
+    let cur = found;
+    while (cur.from && cur.from.from) cur = cur.from;
+    return { x: cur.x, y: cur.y };
+  }
+
+  // Monster step: move only sometimes, controlled by monster.speed (probability)
+  function stepMonster() {
+    const next = bfsNext(monster.x, monster.y, player.x, player.y);
+    if (!next) return;
+    if (Math.random() < monster.speed) {
+      monster.x = next.x;
+      monster.y = next.y;
+    }
+  }
+
+  // Draw functions
+  function drawGrid() {
+    ctx.fillStyle = '#071122';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const v = grid[r][c];
+        const px = c * TILE, py = r * TILE;
+        if (v === 1) { // indestructible
+          ctx.fillStyle = '#243244'; ctx.fillRect(px,py,TILE,TILE);
+          ctx.fillStyle = '#1b2a3a'; ctx.fillRect(px+2,py+2,TILE-4,TILE-4);
+        } else if (v === 4) { // breakable
+          ctx.fillStyle = '#6b4f3b'; ctx.fillRect(px,py,TILE,TILE);
+          ctx.fillStyle = '#8b6b50'; ctx.fillRect(px+2,py+2,TILE-4,TILE-4);
+        } else if (v === 2) {
+          ctx.fillStyle = '#0b8'; ctx.fillRect(px,py,TILE,TILE);
+        } else if (v === 3) {
+          ctx.fillStyle = '#ffd54d'; ctx.fillRect(px,py,TILE,TILE);
+        } else {
+          ctx.fillStyle = '#071122'; ctx.fillRect(px,py,TILE,TILE);
+        }
+        ctx.strokeStyle = 'rgba(0,0,0,0.06)'; ctx.strokeRect(px,py,TILE,TILE);
+      }
+    }
+  }
+
+  function drawPlayer() {
+    const ps = Math.floor(TILE/2);
+    const baseX = player.x * TILE, baseY = player.y * TILE;
+    // two-frame sprite maps (small pixel blocks)
+    const frames = [
+      [[0,0],[1,0],[0,1],[1,1],[1,2]],
+      [[0,0],[1,0],[2,0],[0,1],[1,1],[2,1]]
+    ];
+    const map = frames[player.frame];
+    for (const p of map) {
+      const pxIndex = (player.dir === 1) ? p[0] : (2 - p[0]);
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillRect(baseX + pxIndex * ps, baseY + p[1] * ps, ps, ps);
+    }
+    // eye
+    ctx.fillStyle = '#000';
+    ctx.fillRect(baseX + ps, baseY + ps, Math.max(2, ps/2), Math.max(2, ps/2));
+  }
+
+  function drawMonster() {
+    const ps = Math.floor(TILE/2);
+    const baseX = monster.x * TILE, baseY = monster.y * TILE;
+    const shapes = [
+      [[0,0],[1,0],[0,1],[1,1],[0,2]],
+      [[0,0],[1,0],[2,0],[1,1],[1,2]],
+      [[0,0],[1,0],[0,1],[1,1],[2,1],[1,2]],
+      [[0,0],[1,0],[2,0],[0,1],[1,1],[0,2],[1,2]],
+      [[0,0],[1,0],[0,1],[1,1],[0,2],[2,1]]
+    ];
+    const map = shapes[curLevel % shapes.length];
+    ctx.fillStyle = monster.color;
+    for (const p of map) ctx.fillRect(baseX + p[0]*ps, baseY + p[1]*ps, ps, ps);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(baseX + ps, baseY + ps, Math.max(2, ps/2), Math.max(2, ps/2));
+  }
+
+  function drawHUD() {
+    ctx.fillStyle = 'white';
+    ctx.font = '8px monospace';
+    ctx.fillText('Use Arrows or WASD — reach the yellow tile to finish', 4, canvas.height - 4);
+  }
+
+  function render() {
+    drawGrid();
+    const finish = findTile(3);
+    if (finish) {
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.fillRect(finish.x * TILE + 4, finish.y * TILE + 4, TILE - 8, TILE - 8);
+    }
+    drawPlayer();
+    drawMonster();
+    drawHUD();
+  }
+
+  // Checks
+  function checkFinish() {
+    const f = findTile(3);
+    return f && player.x === f.x && player.y === f.y;
+  }
+  function checkCaught() {
+    return player.x === monster.x && player.y === monster.y;
+  }
+
+  // Overlay: show moral lesson (longer version)
+  function showLessonAndPause() {
+    const def = monsterDefs[curLevel];
+    overlayTitle.textContent = 'Lesson — Level ' + (curLevel + 1) + ': ' + monster.name;
+    overlayText.textContent = def.lesson + "\n\nTakeaway: Make sleep a daily priority — your brain needs rest to think clearly, react quickly, and stay emotionally balanced. Even small improvements in sleep can increase safety, improve focus, and boost mood and memory.";
+    overlay.style.display = 'flex';
+    nextBtn.disabled = false;
+  }
+
+  function showGameOverOverlay() {
+    overlayTitle.textContent = 'Game Over';
+    overlayText.textContent = 'You ran out of lives. Sleep helps performance and reduces mistakes. Restart the game to try again.';
+    overlay.style.display = 'flex';
+    nextBtn.disabled = true;
+  }
+
+  // Movement tick loop
+  let last = performance.now();
+  let accumulator = 0;
+  let running = false;
+
+  function tick(now) {
+    if (!running) return;
+    const dt = now - last;
+    last = now;
+    accumulator += dt;
+    if (accumulator >= MOVE_INTERVAL) {
+      accumulator = 0;
+      stepPlayer();
+      stepMonster();
+
+      if (checkCaught()) {
+        player.lives = Math.max(0, player.lives - 1);
+        livesLabel.textContent = player.lives;
+        if (player.lives <= 0) {
+          statusLabel.textContent = 'Game Over';
+          running = false;
+          showGameOverOverlay();
+          return;
+        } else {
+          statusLabel.textContent = 'You Died — restarting level';
+          // respawn at start of level
+          const s = findTile(2) || {x:1,y:1};
+          player.x = s.x; player.y = s.y;
+        }
+      } else if (checkFinish()) {
+        statusLabel.textContent = 'Finished';
+        running = false;
+        showLessonAndPause();
+      }
+    }
+    render();
+    if (running) requestAnimationFrame(tick);
+  }
+
+  // Event bindings
+  startBtn.addEventListener('click', () => {
+    intro.style.display = 'none';
+    gameArea.style.display = 'flex';
+    // reset and start
+    player.lives = START_LIVES;
+    livesLabel.textContent = player.lives;
+    setLevel(0);
+    running = true;
+    last = performance.now();
+    accumulator = 0;
+    requestAnimationFrame(tick);
+  });
+
+  nextBtn.addEventListener('click', () => {
+    overlay.style.display = 'none';
+    if (curLevel < levels.length - 1) {
+      setLevel(curLevel + 1);
+      running = true;
+      last = performance.now();
+      accumulator = 0;
+      requestAnimationFrame(tick);
+    } else {
+      overlayTitle.textContent = 'You finished all levels!';
+      overlayText.textContent = 'Well done! Remember: consistent sleep supports memory, safety, and overall well-being.';
+      overlay.style.display = 'flex';
+      nextBtn.disabled = true;
+    }
+  });
+
+  restartBtn.addEventListener('click', () => {
+    overlay.style.display = 'none';
+    player.lives = START_LIVES;
+    livesLabel.textContent = player.lives;
+    setLevel(0);
+    running = true;
+    last = performance.now();
+    accumulator = 0;
+    requestAnimationFrame(tick);
+  });
+
+  // initialize first level
+  setLevel(0);
+  render();
+
+})();
+</script>
+</body>
+</html>
